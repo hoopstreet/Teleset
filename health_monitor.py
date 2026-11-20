@@ -4,12 +4,16 @@
 监控账号健康度、代理响应时间、风险评估
 """
 import asyncio
+from contextlib import suppress
 import json
 import os
-from datetime import datetime, timedelta
+import logging
+from datetime import datetime
 from typing import Dict, List
 from account_manager import account_manager
 from proxy_manager import proxy_manager
+from outreach_policy import (account_cooldown_remaining, clear_account_cooldowns,
+                              record_provider_restriction, OutreachDenied)
 
 
 ACCOUNTS_DIR = "./accounts"
@@ -23,6 +27,7 @@ class HealthMonitor:
         self.health_data: Dict = {}
         self._load_health()
         self._monitoring = False
+        self._task = None
 
     def _load_health(self):
         """加载健康数据"""
@@ -164,30 +169,55 @@ class HealthMonitor:
             "details": self.health_data
         }
 
-    async def check_account_health(self, account_id: str) -> Dict:
+    async def check_account_health(self, account_id: str, probe: bool = False) -> Dict:
         """
         检查账号健康状态
 
         Args:
             account_id: 账号ID
+            probe: 操作员显式检查时绕过等待并验证账号是否真的可用
 
         Returns:
             健康状态
         """
         try:
-            client = await account_manager.get_client(account_id)
+            remaining = account_cooldown_remaining(account_id, "account")
+            if remaining and not probe:
+                return {"status": "cooldown", "retry_after": int(remaining) + 1}
+            client = await account_manager.get_client(account_id, ignore_cooldown=probe)
             if not client:
-                self.record_login_failure(account_id, "无法获取客户端")
-                return {"status": "unhealthy", "error": "无法连接"}
-
-            if not await client.is_user_authorized():
-                self.record_login_failure(account_id, "未授权")
-                return {"status": "unhealthy", "error": "未授权"}
+                remaining = account_cooldown_remaining(account_id, "account")
+                if remaining:
+                    return {"status": "cooldown", "retry_after": int(remaining) + 1}
+                error = account_manager.connection_errors.get(account_id, "Account unavailable. Sign in again.")
+                self.record_login_failure(account_id, error)
+                return {"status": "unhealthy", "error": error}
 
             # 测试发送消息能力（获取me）
-            me = await client.get_me()
+            try:
+                me = await asyncio.wait_for(client.get_me(), timeout=10)
+            except (Exception, asyncio.CancelledError):
+                if account_manager.clients.get(account_id) is client:
+                    account_manager.clients.pop(account_id, None)
+                with suppress(Exception):
+                    await asyncio.wait_for(client.disconnect(), timeout=2)
+                raise
+            if me is None:
+                error = "Telegram session expired or revoked. Sign in again using Add account."
+                account_manager.connection_errors[account_id] = error
+                account_manager.clients.pop(account_id, None)
+                await asyncio.wait_for(client.disconnect(), timeout=2)
+                self.record_login_failure(account_id, error)
+                return {"status": "unhealthy", "error": error}
 
-            # 记录成功
+            # Clear a previous transient error even when the client was cached.
+            account_manager.connection_errors.pop(account_id, None)
+            # get_me proves the account is alive; discard any stale wait so the
+            # dashboard stops hiding a usable account behind an old limit.
+            try:
+                clear_account_cooldowns(account_id, "account")
+            except OutreachDenied:
+                pass
             self.record_login_success(account_id)
 
             # 检查代理响应时间
@@ -195,14 +225,13 @@ class HealthMonitor:
             if proxy:
                 # 转换回原始格式用于测试
                 proxy_for_test = None
-                if proxy_manager.global_proxy and proxy_manager.global_proxy.get("host"):
+                for proxy_config in proxy_manager.proxies.values():
+                    if (account_id in proxy_config.get("assigned_to", [])
+                            and proxy_config.get("host") and proxy_config.get("port")):
+                        proxy_for_test = proxy_config
+                        break
+                if proxy_for_test is None:
                     proxy_for_test = proxy_manager.global_proxy
-                else:
-                    # 查找账号关联的独立代理
-                    for proxy_id, proxy_config in proxy_manager.proxies.items():
-                        if "assigned_to" in proxy_config and account_id in proxy_config["assigned_to"]:
-                            proxy_for_test = proxy_config
-                            break
 
                 if proxy_for_test:
                     result = await proxy_manager.test_proxy(proxy_for_test)
@@ -217,9 +246,17 @@ class HealthMonitor:
                 "risk_level": self.health_data.get(account_id, {}).get("risk_level", "low")
             }
 
-        except Exception as e:
-            self.record_login_failure(account_id, str(e))
-            return {"status": "unhealthy", "error": str(e)}
+        except Exception as exc:
+            record_provider_restriction(account_id, exc)
+            remaining = account_cooldown_remaining(account_id, "account")
+            if remaining:
+                error = f"Telegram requires a wait of {int(remaining) + 1} seconds. Try after the cooldown."
+                account_manager.connection_errors[account_id] = error
+                return {"status": "cooldown", "retry_after": int(remaining) + 1}
+            error = "Connection check failed. Test the assigned proxy and try again."
+            account_manager.connection_errors[account_id] = error
+            self.record_login_failure(account_id, error)
+            return {"status": "unhealthy", "error": error}
 
     async def start_monitoring(self, interval: int = 60):
         """
@@ -235,15 +272,23 @@ class HealthMonitor:
 
         async def monitor_loop():
             while self._monitoring:
-                for account_id in account_manager.accounts.keys():
-                    await self.check_account_health(account_id)
+                try:
+                    result = await proxy_manager.maintain_free_global_proxy()
+                    logging.getLogger(__name__).info("proxy_maintenance status=%s", result["status"])
+                    for account_id in list(account_manager.accounts):
+                        await self.check_account_health(account_id)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("health_monitor error=%s", type(exc).__name__)
                 await asyncio.sleep(interval)
 
-        asyncio.create_task(monitor_loop())
+        self._task = asyncio.create_task(monitor_loop())
 
     def stop_monitoring(self):
         """停止监控"""
         self._monitoring = False
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
 
     def get_risk_accounts(self) -> List[str]:
         """获取高风险账号列表"""

@@ -1,0 +1,304 @@
+name: CI · Migrate · Deploy
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      worker_only:
+        description: "Deploy only the Worker after live backend compatibility checks"
+        type: boolean
+        default: false
+      skip_deploy:
+        description: "Skip Cloudflare deploy"
+        type: boolean
+        default: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  IMAGE_NAME: hillstreet/open-teleset
+
+permissions:
+  contents: read
+
+jobs:
+  # ─── 1. LINT + TESTS ────────────────────────────────────────────
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install deps
+        run: pip install -r requirements-prod.txt pytest pytest-asyncio ruff
+      - name: Lint
+        run: ruff check src scripts || true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Edge and dashboard auth tests
+        run: node --test tests/*.mjs
+      - name: Python tests
+        run: |
+          export SESSION_ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+          PYTHONPATH=src pytest tests/ -q --tb=short
+
+  container-test:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to Docker Hub
+        # Authenticated base-image pulls avoid the anonymous rate limit that was
+        # failing the build at the FROM step. Skipped when no credentials are
+        # present (e.g. fork PRs); the build then falls back to anonymous pulls.
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build runtime image
+        run: docker build -f deploy/Dockerfile -t open-teleset-test .
+      - name: Verify startup and anonymous access boundary
+        run: |
+          docker run -d --name teleset-test -p 8080:8080 open-teleset-test
+          trap 'docker rm -f teleset-test >/dev/null' EXIT
+          python scripts/container_smoke.py
+
+  # ─── 2. MIGRATIONS ──────────────────────────────────────────────
+  migrate:
+    needs: [test, container-test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install asyncpg python-dotenv
+      - name: Apply migrations
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_POOLER_URL: ${{ secrets.DATABASE_POOLER_URL }}
+          PGSSLROOTCERT: deploy/certs/supabase-prod-ca-2021.crt
+          SUPABASE_REGION: ap-southeast-1
+        shell: bash
+        run: |
+          set +e
+          OUTPUT=$(python scripts/apply_migrations.py 2>&1)
+          CODE=$?
+          echo "$OUTPUT"
+          if [ "$CODE" -eq 0 ]; then
+            echo "### Migrations applied" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # The legacy public migration set is intentionally inapplicable to the
+          # canonical shared Supabase project. That is an accepted skip, not a
+          # deploy blocker; real database readiness is proven by /readyz.
+          if echo "$OUTPUT" | grep -qE "MIGRATIONS_STATUS=(not_applicable|not_configured)"; then
+            echo "### Legacy migrations intentionally skipped (shared/canonical target)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Database readiness is verified by the runtime /readyz probe." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # An unreachable database must not freeze all code delivery. Record it
+          # loudly, keep the gate advisory, and let /readyz stay fail-closed.
+          if echo "$OUTPUT" | grep -q "MIGRATIONS_STATUS=unreachable"; then
+            echo "::warning title=Database unreachable::Migrations were skipped; /readyz will stay 503 until the connection reference is fixed."
+            echo "### Migrations skipped — database unreachable" >> "$GITHUB_STEP_SUMMARY"
+            echo "Fix DATABASE_POOLER_URL/DATABASE_URL on the runtime; /readyz remains the readiness gate." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "### Migration failure" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+  # ─── 3. DOCKER BUILD + PUSH ─────────────────────────────────────
+  docker:
+    needs: [test, container-test, migrate]
+    if: |
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_dispatch' || inputs.worker_only == false)
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest
+            type=raw,value=1.0.${{ github.run_number }}
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test image
+        run: |
+          docker run --rm ${{ env.IMAGE_NAME }}:latest python -c "print('✅ image ok')"
+
+  # ─── 4. CLOUDFLARE WORKER ────────────────────────────────────────
+  worker-compatibility:
+    needs: [test, container-test, migrate]
+    if: |
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.worker_only == true && inputs.skip_deploy == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Verify live origin health, readiness, and authorization contract
+        run: python scripts/worker_preflight.py
+
+  deploy-worker:
+    needs: [test, container-test, docker, migrate, worker-compatibility]
+    if: |
+      always() && !cancelled() && github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      needs.test.result == 'success' && needs.container-test.result == 'success' &&
+      needs.migrate.result == 'success' &&
+      (github.event_name != 'workflow_dispatch' || inputs.skip_deploy == false) &&
+      (needs.docker.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && inputs.worker_only == true &&
+        needs.worker-compatibility.result == 'success'))
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm install -g wrangler@3
+      - name: Deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          wrangler deploy
+          echo "✅ Worker deployed"
+      - name: Configure Worker secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          echo "https://open-teleset-prod.zeabur.app" | wrangler secret put ORIGIN
+          echo "✅ ORIGIN → Zeabur backend"
+
+  # ─── 5. CLOUDFLARE PAGES ─────────────────────────────────────────
+  deploy-pages:
+    needs: [test, container-test, migrate]
+    if: |
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_dispatch' || inputs.worker_only == false)
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build Pages artifact
+        env:
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          test -n "$SUPABASE_PUBLISHABLE_KEY"
+          mkdir -p cf-pages
+          cp -r static/* cf-pages/
+          mkdir -p cf-pages/static
+          cp static/csv.js cf-pages/static/csv.js
+          # Self-hosted vendor libs must be reachable at /static/vendor/* too
+          # (the dashboard references them same-origin).
+          mkdir -p cf-pages/static/vendor
+          cp -r static/vendor/* cf-pages/static/vendor/
+          CONFIG_FILE=cf-pages/config.js node -e 'const fs=require("fs"); const p=process.env.CONFIG_FILE; const key=process.env.SUPABASE_PUBLISHABLE_KEY; const s=fs.readFileSync(p,"utf8"); if(!s.includes("__SUPABASE_PUBLISHABLE_KEY__")) throw new Error("publishable-key placeholder missing"); fs.writeFileSync(p,s.replace("__SUPABASE_PUBLISHABLE_KEY__",key));'
+          find cf-pages -name '*.zip' -delete || true
+      - name: Deploy Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npm install -g wrangler@3
+          wrangler pages deploy cf-pages \
+            --project-name=open-teleset-dashboard \
+            --branch=main \
+            --commit-dirty=true
+          echo "✅ Pages → https://open-teleset.site"
+
+  # ─── 6. SUPABASE EDGE FUNCTIONS ──────────────────────────────────
+  deploy-edge:
+    needs: [test, container-test, migrate]
+    if: |
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_dispatch' || inputs.worker_only == false) &&
+      (github.event_name != 'workflow_dispatch' || inputs.skip_deploy == false)
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Deploy edge functions
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_TOKEN }}
+        run: |
+          supabase link --project-ref hoseohvgoiarxluxqwqv
+          # The CLI refuses a non-interactive deploy without an explicit confirmation.
+          supabase functions deploy health-ping  --project-ref hoseohvgoiarxluxqwqv --no-verify-jwt --yes
+          supabase functions deploy run-schedules --project-ref hoseohvgoiarxluxqwqv --yes
+          supabase functions deploy send-message  --project-ref hoseohvgoiarxluxqwqv --yes
+          echo "✅ Edge functions deployed"
+
+  # ─── 7. SUMMARY ──────────────────────────────────────────────────
+  summary:
+    needs: [test, container-test, migrate, docker, worker-compatibility, deploy-worker, deploy-pages, deploy-edge]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: CI Summary
+        run: |
+          echo "## open-teleset CI Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Job | Result |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Test | ${{ needs.test.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Container | ${{ needs.container-test.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Worker compatibility | ${{ needs.worker-compatibility.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Migrate | ${{ needs.migrate.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Docker | ${{ needs.docker.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Worker | ${{ needs.deploy-worker.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Pages | ${{ needs.deploy-pages.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Edge Fns | ${{ needs.deploy-edge.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Live URLs" >> $GITHUB_STEP_SUMMARY
+          echo "- **Site**: https://open-teleset.site" >> $GITHUB_STEP_SUMMARY
+          echo "- **Pages**: https://open-teleset-dashboard.pages.dev" >> $GITHUB_STEP_SUMMARY
+          echo "- **Worker**: https://open-teleset.hillstreet-ph.workers.dev" >> $GITHUB_STEP_SUMMARY
+          echo "- **Health**: https://open-teleset.site/health" >> $GITHUB_STEP_SUMMARY
+          echo "- **Docker**: hillstreet/open-teleset:latest" >> $GITHUB_STEP_SUMMARY

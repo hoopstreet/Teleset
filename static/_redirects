@@ -1,0 +1,5 @@
+# open-teleset.site Cloudflare Pages redirects
+# Root serves index.html (the public landing page); /dashboard serves the app
+
+# www redirect
+https://www.open-teleset.site/* https://open-teleset.site/:splat 301

@@ -4,13 +4,14 @@ Telegram QR Code Login
 使用 Telethon 原生 QR 登录功能
 """
 import os
+from session_manager import session_manager
 import asyncio
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
-# 内置公开凭据
-API_ID = 2040
-API_HASH = "b18441a1ff607e10a989891a5462e627"
+# 从环境变量读取凭据，保留默认值用于开发
+API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
+API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 SESSION_FILE = ".telegram_session"
 
 
@@ -62,8 +63,8 @@ async def main():
 
         # 保存到临时文件
         img.save("/tmp/telegram_qr_login.png")
-        print(f"✅ QR Code 已保存到: /tmp/telegram_qr_login.png")
-        print(f"   请打开此文件并扫描\n")
+        print("✅ QR Code 已保存到: /tmp/telegram_qr_login.png")
+        print("   请打开此文件并扫描\n")
 
         # 尝试在 macOS 上用预览打开
         os.system("open /tmp/telegram_qr_login.png 2>/dev/null")
@@ -82,15 +83,14 @@ async def main():
 
         if await client.is_user_authorized():
             me = await client.get_me()
-            print(f"\n✅ 登录成功!")
+            print("\n✅ 登录成功!")
             print(f"   姓名: {me.first_name} {me.last_name or ''}")
             print(f"   用户名: @{me.username if me.username else 'N/A'}")
             print(f"   ID: {me.id}")
 
             # 保存 session
             session_string = client.session.save()
-            with open(SESSION_FILE, "w") as f:
-                f.write(session_string)
+            session_manager.save_session(session_string)
 
             print(f"\n✅ Session 已保存到 {SESSION_FILE}")
             print("   现在可以启动 MCP 服务器: python main.py")
